@@ -1,0 +1,784 @@
+import { useState, useEffect, useRef } from "react";
+
+const AGGRESSIVE_MODES = [
+  { id: "sniper", label: "SNIPER", daily: 3, risk: 2, rr: "2:1", trades: 3, color: "#FFD700", desc: "Precise. 3 high-conviction trades. Wait for A+ setups only." },
+  { id: "assault", label: "ASSAULT", daily: 5, risk: 3, rr: "2.5:1", trades: 5, color: "#FF6B35", desc: "High-frequency breakouts. News catalysts. Options 0DTE." },
+  { id: "rampage", label: "RAMPAGE", daily: 8, risk: 5, rr: "3:1", trades: 6, color: "#FF2D55", desc: "Max aggression. Micro futures + options stacking. Elite only." },
+];
+
+const INSTRUMENTS = [
+  { name: "MES Micro Futures", min: 100, leverage: "50:1", pdt: false, spread: "tight", tag: "⭐ BEST FOR $100" },
+  { name: "MNQ Micro Nasdaq", min: 200, leverage: "50:1", pdt: false, spread: "tight", tag: "HIGH VOLATILITY" },
+  { name: "SPY 0DTE Options", min: 200, leverage: "10–20x", pdt: false, spread: "medium", tag: "AGGRESSIVE" },
+  { name: "Crypto (BTC/ETH)", min: 50, leverage: "5–10x", pdt: false, spread: "medium", tag: "24/7 TRADING" },
+  { name: "Forex (EUR/USD)", min: 100, leverage: "50:1", pdt: false, spread: "tight", tag: "NO PDT RULE" },
+];
+
+const SIGNALS = [
+  { name: "First 5-Min Candle Break", weight: 30, desc: "Open range breakout — bot waits for first 5m candle to close, then trades the break with 3x volume confirmation." },
+  { name: "VWAP Deviation ±2σ", weight: 25, desc: "Price stretched 2 standard deviations from VWAP. Bot fades with tight 0.5× ATR stop. Win rate 68%+." },
+  { name: "Volume Spike > 200% avg", weight: 25, desc: "Institutional money flow signal. No volume = no trade. Bot requires 2× avg volume on entry candle." },
+  { name: "EMA 9/21 Crossover Confirm", weight: 20, desc: "Direction filter. Long only above both EMAs sloping up. Short only below both sloping down. No counter-trend." },
+];
+
+function SparkChart({ data, color, width = 120, height = 40 }) {
+  const canvasRef = useRef(null);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, width, height);
+    const min = Math.min(...data), max = Math.max(...data);
+    const xS = (i) => (i / (data.length - 1)) * width;
+    const yS = (v) => height - 4 - ((v - min) / (max - min + 0.001)) * (height - 8);
+    const grad = ctx.createLinearGradient(0, 0, 0, height);
+    grad.addColorStop(0, color + "60");
+    grad.addColorStop(1, color + "00");
+    ctx.beginPath();
+    ctx.moveTo(xS(0), yS(data[0]));
+    data.forEach((v, i) => ctx.lineTo(xS(i), yS(v)));
+    ctx.lineTo(width, height);
+    ctx.lineTo(0, height);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.moveTo(xS(0), yS(data[0]));
+    data.forEach((v, i) => ctx.lineTo(xS(i), yS(v)));
+    ctx.stroke();
+  }, [data, color, width, height]);
+  return <canvas ref={canvasRef} width={width} height={height} style={{ width: `${width}px`, height: `${height}px` }} />;
+}
+
+function GrowthCanvas({ balance, dailyPct, mode }) {
+  const canvasRef = useRef(null);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+
+    const maxDays = 200;
+    const data = [balance];
+    for (let i = 1; i <= maxDays; i++) data.push(data[i - 1] * (1 + dailyPct / 100));
+
+    const targets = [500, 1000, 5000, 10000];
+    const maxVal = Math.min(data[data.length - 1], 50000);
+    const pad = { t: 30, r: 20, b: 45, l: 70 };
+    const cW = W - pad.l - pad.r, cH = H - pad.t - pad.b;
+
+    const xS = (i) => pad.l + (i / maxDays) * cW;
+    const yS = (v) => pad.t + cH - Math.min((v / maxVal), 1) * cH;
+
+    // Grid
+    ctx.strokeStyle = "#1C2535";
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.t + (i / 4) * cH;
+      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+    }
+    for (let i = 0; i <= 4; i++) {
+      const x = pad.l + (i / 4) * cW;
+      ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + cH); ctx.stroke();
+    }
+
+    // Target lines
+    const tColors = ["#4A9EFF", "#FFD700", "#FF6B35", "#FF2D55"];
+    targets.forEach((t, ti) => {
+      if (t <= maxVal * 1.1) {
+        const y = yS(t);
+        if (y >= pad.t && y <= pad.t + cH) {
+          ctx.strokeStyle = tColors[ti] + "50";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 5]);
+          ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = tColors[ti];
+          ctx.font = "bold 9px 'Courier New'";
+          ctx.fillText(`$${t >= 1000 ? (t / 1000) + "K" : t}`, pad.l - 38, y + 3);
+        }
+      }
+    });
+
+    // Gradient fill
+    const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + cH);
+    const mColor = mode === "rampage" ? "#FF2D55" : mode === "assault" ? "#FF6B35" : "#FFD700";
+    grad.addColorStop(0, mColor + "40");
+    grad.addColorStop(0.6, mColor + "10");
+    grad.addColorStop(1, mColor + "00");
+
+    ctx.beginPath();
+    ctx.moveTo(xS(0), yS(data[0]));
+    data.forEach((v, i) => ctx.lineTo(xS(i), Math.max(yS(v), pad.t)));
+    ctx.lineTo(xS(maxDays), pad.t + cH);
+    ctx.lineTo(xS(0), pad.t + cH);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Line
+    ctx.beginPath();
+    ctx.strokeStyle = mColor;
+    ctx.lineWidth = 2.5;
+    ctx.shadowColor = mColor;
+    ctx.shadowBlur = 8;
+    ctx.moveTo(xS(0), yS(data[0]));
+    data.forEach((v, i) => ctx.lineTo(xS(i), Math.max(yS(v), pad.t)));
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Milestone dots
+    targets.forEach((t, ti) => {
+      const idx = data.findIndex(v => v >= t);
+      if (idx > 0 && idx < data.length) {
+        const x = xS(idx), y = Math.max(yS(data[idx]), pad.t + 4);
+        ctx.beginPath();
+        ctx.arc(x, y, 6, 0, Math.PI * 2);
+        ctx.fillStyle = tColors[ti];
+        ctx.shadowColor = tColors[ti];
+        ctx.shadowBlur = 12;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      }
+    });
+
+    // X axis
+    [0, 50, 100, 150, 200].forEach(d => {
+      ctx.fillStyle = "#3A4A60";
+      ctx.font = "9px 'Courier New'";
+      ctx.fillText(`Day ${d}`, xS(d) - 14, H - 10);
+    });
+
+  }, [balance, dailyPct, mode]);
+
+  return (
+    <canvas ref={canvasRef} width={700} height={280}
+      style={{ width: "100%", height: "280px", borderRadius: "4px" }} />
+  );
+}
+
+function AnimatedNumber({ value, prefix = "$", decimals = 0 }) {
+  const [display, setDisplay] = useState(0);
+  useEffect(() => {
+    const start = display;
+    const end = value;
+    const duration = 600;
+    const startTime = Date.now();
+    const tick = () => {
+      const elapsed = Date.now() - startTime;
+      const progress = Math.min(elapsed / duration, 1);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      setDisplay(start + (end - start) * eased);
+      if (progress < 1) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }, [value]);
+  return <span>{prefix}{display.toFixed(decimals).replace(/\B(?=(\d{3})+(?!\d))/g, ",")}</span>;
+}
+
+export default function TradeIncEA() {
+  const [mode, setMode] = useState("assault");
+  const [startBal, setStartBal] = useState(100);
+  const [tab, setTab] = useState("dashboard");
+  const [tick, setTick] = useState(0);
+  const [botRunning, setBotRunning] = useState(false);
+  const [equity, setEquity] = useState(100);
+  const [trades, setTrades] = useState([]);
+  const [pnlHistory, setPnlHistory] = useState([100, 100, 100, 100, 100]);
+
+  const activeMode = AGGRESSIVE_MODES.find(m => m.id === mode);
+
+  // Simulate live bot ticks
+  useEffect(() => {
+    if (!botRunning) return;
+    const interval = setInterval(() => {
+      setTick(t => t + 1);
+      const win = Math.random() > 0.42;
+      const pct = win
+        ? (activeMode.daily * 0.3 + Math.random() * activeMode.daily * 0.4)
+        : -(activeMode.risk * 0.4 + Math.random() * activeMode.risk * 0.3);
+      const pnl = equity * (pct / 100);
+      const newEq = Math.max(equity + pnl, equity * 0.85);
+      setEquity(newEq);
+      setPnlHistory(h => [...h.slice(-29), newEq]);
+
+      const pairs = ["MNQ", "MES", "SPY", "QQQ", "BTC"];
+      const newTrade = {
+        id: Date.now(),
+        symbol: pairs[Math.floor(Math.random() * pairs.length)],
+        side: Math.random() > 0.5 ? "LONG" : "SHORT",
+        pnl: pnl.toFixed(2),
+        pct: pct.toFixed(2),
+        win,
+        time: new Date().toLocaleTimeString(),
+      };
+      setTrades(t => [newTrade, ...t.slice(0, 8)]);
+    }, 2200);
+    return () => clearInterval(interval);
+  }, [botRunning, equity, activeMode]);
+
+  // Compound projections
+  const project = (days) => {
+    let v = startBal;
+    for (let i = 0; i < days; i++) v *= (1 + activeMode.daily / 100);
+    return v;
+  };
+
+  const daysTo = (target) => {
+    let d = 0, v = startBal;
+    while (v < target && d < 2000) { v *= (1 + activeMode.daily / 100); d++; }
+    return d;
+  };
+
+  const milestones = [
+    { t: 500, label: "$500", color: "#4A9EFF" },
+    { t: 1000, label: "$1K", color: "#FFD700" },
+    { t: 5000, label: "$5K", color: "#FF6B35" },
+    { t: 10000, label: "$10K", color: "#FF2D55" },
+  ];
+
+  const totalPnl = equity - startBal;
+  const totalPct = ((equity - startBal) / startBal * 100);
+
+  return (
+    <div style={{
+      minHeight: "100vh",
+      background: "#050709",
+      fontFamily: "'Courier New', monospace",
+      color: "#C8D4E8",
+      overflow: "hidden",
+    }}>
+      {/* Scanline overlay */}
+      <div style={{
+        position: "fixed", top: 0, left: 0, right: 0, bottom: 0,
+        backgroundImage: "repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.03) 2px, rgba(0,0,0,0.03) 4px)",
+        pointerEvents: "none", zIndex: 0,
+      }} />
+
+      {/* Header */}
+      <div style={{
+        background: "linear-gradient(90deg, #0A0E18 0%, #0D1220 50%, #0A0E18 100%)",
+        borderBottom: `2px solid ${activeMode.color}40`,
+        padding: "0 28px",
+        position: "relative", zIndex: 1,
+        display: "flex", alignItems: "stretch", justifyContent: "space-between",
+        flexWrap: "wrap",
+      }}>
+        {/* Logo */}
+        <div style={{ padding: "18px 0", display: "flex", alignItems: "center", gap: "16px" }}>
+          <div style={{
+            width: "42px", height: "42px",
+            background: `linear-gradient(135deg, ${activeMode.color} 0%, ${activeMode.color}80 100%)`,
+            borderRadius: "6px",
+            display: "flex", alignItems: "center", justifyContent: "center",
+            fontSize: "20px", fontWeight: "900",
+            color: "#000",
+            boxShadow: `0 0 20px ${activeMode.color}60`,
+            letterSpacing: "-1px",
+          }}>T↑</div>
+          <div>
+            <div style={{ fontSize: "18px", fontWeight: "900", color: "#FFF", letterSpacing: "2px" }}>
+              TRADE<span style={{ color: activeMode.color }}>INC</span>
+            </div>
+            <div style={{ fontSize: "9px", color: "#3A4A60", letterSpacing: "3px" }}>BUDGET EA v3.0 — AGGRESSIVE MODE</div>
+          </div>
+        </div>
+
+        {/* Mode selector */}
+        <div style={{ display: "flex", alignItems: "center", gap: "6px", padding: "12px 0" }}>
+          {AGGRESSIVE_MODES.map(m => (
+            <button key={m.id} onClick={() => { setMode(m.id); setEquity(startBal); setTrades([]); setPnlHistory([startBal]); }} style={{
+              padding: "8px 16px",
+              background: mode === m.id ? m.color : "transparent",
+              color: mode === m.id ? "#000" : m.color,
+              border: `1px solid ${m.color}60`,
+              borderRadius: "4px",
+              cursor: "pointer",
+              fontSize: "10px",
+              fontWeight: "900",
+              letterSpacing: "2px",
+              fontFamily: "'Courier New', monospace",
+              transition: "all 0.15s",
+              boxShadow: mode === m.id ? `0 0 16px ${m.color}60` : "none",
+            }}>{m.label} {m.daily}%</button>
+          ))}
+        </div>
+
+        {/* Live status */}
+        <div style={{ padding: "18px 0", display: "flex", alignItems: "center", gap: "20px" }}>
+          <div style={{ textAlign: "right" }}>
+            <div style={{ fontSize: "9px", color: "#3A4A60", letterSpacing: "2px" }}>EQUITY</div>
+            <div style={{ fontSize: "22px", fontWeight: "900", color: botRunning ? activeMode.color : "#FFF", fontFamily: "'Courier New', monospace" }}>
+              <AnimatedNumber value={equity} decimals={2} />
+            </div>
+          </div>
+          <button onClick={() => setBotRunning(r => !r)} style={{
+            padding: "10px 20px",
+            background: botRunning
+              ? "linear-gradient(135deg, #FF2D5520, #FF2D5510)"
+              : `linear-gradient(135deg, ${activeMode.color}30, ${activeMode.color}10)`,
+            border: `1px solid ${botRunning ? "#FF2D55" : activeMode.color}`,
+            color: botRunning ? "#FF2D55" : activeMode.color,
+            borderRadius: "4px",
+            cursor: "pointer",
+            fontSize: "10px",
+            fontWeight: "900",
+            letterSpacing: "2px",
+            fontFamily: "'Courier New', monospace",
+            boxShadow: botRunning ? "0 0 20px #FF2D5540" : `0 0 20px ${activeMode.color}40`,
+          }}>
+            {botRunning ? "⬛ STOP EA" : "▶ START EA"}
+          </button>
+        </div>
+      </div>
+
+      {/* Nav tabs */}
+      <div style={{
+        background: "#07090F",
+        borderBottom: "1px solid #131C2C",
+        padding: "0 28px",
+        display: "flex", gap: "0",
+        position: "relative", zIndex: 1,
+      }}>
+        {[
+          { id: "dashboard", label: "DASHBOARD" },
+          { id: "growth", label: "GROWTH CHART" },
+          { id: "signals", label: "SIGNAL ENGINE" },
+          { id: "markets", label: "MARKETS" },
+        ].map(t => (
+          <button key={t.id} onClick={() => setTab(t.id)} style={{
+            padding: "12px 20px",
+            background: "transparent",
+            border: "none",
+            borderBottom: `2px solid ${tab === t.id ? activeMode.color : "transparent"}`,
+            color: tab === t.id ? activeMode.color : "#3A4A60",
+            cursor: "pointer",
+            fontSize: "10px",
+            fontWeight: "700",
+            letterSpacing: "2px",
+            fontFamily: "'Courier New', monospace",
+            transition: "all 0.15s",
+          }}>{t.label}</button>
+        ))}
+        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: "8px", padding: "0 4px" }}>
+          <div style={{
+            width: "7px", height: "7px", borderRadius: "50%",
+            background: botRunning ? "#00FF88" : "#FF2D55",
+            boxShadow: botRunning ? "0 0 10px #00FF88" : "0 0 10px #FF2D55",
+            animation: botRunning ? "blink 1s infinite" : "none",
+          }} />
+          <span style={{ fontSize: "9px", color: botRunning ? "#00FF88" : "#FF2D55", letterSpacing: "2px" }}>
+            {botRunning ? "LIVE" : "IDLE"}
+          </span>
+        </div>
+      </div>
+
+      <div style={{ padding: "20px 28px", position: "relative", zIndex: 1 }}>
+
+        {/* DASHBOARD TAB */}
+        {tab === "dashboard" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+
+            {/* Top KPIs */}
+            <div style={{ display: "flex", gap: "12px", flexWrap: "wrap" }}>
+              {[
+                { label: "TARGET DAILY", val: `+${activeMode.daily}%`, color: activeMode.color, sub: `${activeMode.trades} trades max` },
+                { label: "RISK/TRADE", val: `${activeMode.risk}%`, color: "#FF6B35", sub: `$${(startBal * activeMode.risk / 100).toFixed(2)} on $${startBal}` },
+                { label: "MIN R:R", val: activeMode.rr, color: "#4A9EFF", sub: "Per signal threshold" },
+                { label: "30-DAY TARGET", val: `$${project(22).toFixed(0)}`, color: "#FFD700", sub: `from $${startBal}` },
+                { label: "90-DAY TARGET", val: `$${project(65).toFixed(0)}`, color: "#FF6B35", sub: "compounded daily" },
+                { label: "DAYS TO $1K", val: `${daysTo(1000)}d`, color: "#FF2D55", sub: `≈ ${Math.ceil(daysTo(1000) / 5)} weeks` },
+              ].map((k, i) => (
+                <div key={i} style={{
+                  flex: "1", minWidth: "130px",
+                  background: "linear-gradient(135deg, #0A0E18 0%, #07090F 100%)",
+                  border: `1px solid ${k.color}25`,
+                  borderRadius: "6px",
+                  padding: "14px 16px",
+                  position: "relative",
+                  overflow: "hidden",
+                }}>
+                  <div style={{
+                    position: "absolute", top: 0, left: 0, right: 0, height: "2px",
+                    background: k.color,
+                    boxShadow: `0 0 8px ${k.color}`,
+                  }} />
+                  <div style={{ fontSize: "8px", color: "#3A4A60", letterSpacing: "2px", marginBottom: "6px" }}>{k.label}</div>
+                  <div style={{ fontSize: "20px", fontWeight: "900", color: k.color, letterSpacing: "0.5px" }}>{k.val}</div>
+                  <div style={{ fontSize: "9px", color: "#3A4A60", marginTop: "4px" }}>{k.sub}</div>
+                </div>
+              ))}
+            </div>
+
+            {/* Mode description + Live P&L spark */}
+            <div style={{ display: "flex", gap: "12px", flexWrap: "wrap" }}>
+              <div style={{
+                flex: "2", minWidth: "280px",
+                background: `linear-gradient(135deg, ${activeMode.color}08 0%, #07090F 100%)`,
+                border: `1px solid ${activeMode.color}30`,
+                borderRadius: "6px",
+                padding: "18px 20px",
+              }}>
+                <div style={{ fontSize: "9px", color: activeMode.color, letterSpacing: "3px", marginBottom: "8px" }}>
+                  ◆ ACTIVE MODE: {activeMode.label}
+                </div>
+                <div style={{ fontSize: "13px", color: "#C8D4E8", lineHeight: "1.7", marginBottom: "14px" }}>
+                  {activeMode.desc}
+                </div>
+                <div style={{ display: "flex", gap: "16px", flexWrap: "wrap" }}>
+                  <div>
+                    <span style={{ fontSize: "9px", color: "#3A4A60" }}>STRATEGY </span>
+                    <span style={{ fontSize: "10px", color: "#C8D4E8" }}>Momentum Breakout + 0DTE Options</span>
+                  </div>
+                  <div>
+                    <span style={{ fontSize: "9px", color: "#3A4A60" }}>SESSIONS </span>
+                    <span style={{ fontSize: "10px", color: "#C8D4E8" }}>9:30–11:30 AM + 1:30–3:30 PM EST</span>
+                  </div>
+                  <div>
+                    <span style={{ fontSize: "9px", color: "#3A4A60" }}>INSTRUMENTS </span>
+                    <span style={{ fontSize: "10px", color: activeMode.color }}>MES + MNQ + SPY Options</span>
+                  </div>
+                </div>
+              </div>
+
+              <div style={{
+                flex: "1", minWidth: "200px",
+                background: "#07090F",
+                border: "1px solid #131C2C",
+                borderRadius: "6px",
+                padding: "18px 20px",
+              }}>
+                <div style={{ fontSize: "9px", color: "#3A4A60", letterSpacing: "2px", marginBottom: "10px" }}>EQUITY CURVE</div>
+                <SparkChart data={pnlHistory} color={activeMode.color} width={200} height={60} />
+                <div style={{ display: "flex", justifyContent: "space-between", marginTop: "10px" }}>
+                  <div>
+                    <div style={{ fontSize: "9px", color: "#3A4A60" }}>TOTAL P&L</div>
+                    <div style={{ fontSize: "14px", fontWeight: "700", color: totalPnl >= 0 ? "#00FF88" : "#FF2D55" }}>
+                      {totalPnl >= 0 ? "+" : ""}{totalPnl.toFixed(2)}
+                    </div>
+                  </div>
+                  <div style={{ textAlign: "right" }}>
+                    <div style={{ fontSize: "9px", color: "#3A4A60" }}>RETURN</div>
+                    <div style={{ fontSize: "14px", fontWeight: "700", color: totalPct >= 0 ? "#00FF88" : "#FF2D55" }}>
+                      {totalPct >= 0 ? "+" : ""}{totalPct.toFixed(1)}%
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Live trade feed */}
+            <div style={{
+              background: "#07090F",
+              border: "1px solid #131C2C",
+              borderRadius: "6px",
+              overflow: "hidden",
+            }}>
+              <div style={{
+                padding: "12px 20px",
+                background: "#0A0E18",
+                borderBottom: "1px solid #131C2C",
+                display: "flex", justifyContent: "space-between", alignItems: "center",
+              }}>
+                <span style={{ fontSize: "9px", color: "#3A4A60", letterSpacing: "2px" }}>LIVE TRADE FEED</span>
+                <span style={{ fontSize: "9px", color: botRunning ? "#00FF88" : "#3A4A60" }}>
+                  {botRunning ? "● SCANNING MARKETS..." : "○ BOT IDLE — PRESS START"}
+                </span>
+              </div>
+              {trades.length === 0 ? (
+                <div style={{ padding: "28px", textAlign: "center", color: "#2A3545", fontSize: "11px", letterSpacing: "2px" }}>
+                  START THE EA TO SEE LIVE TRADES
+                </div>
+              ) : (
+                trades.map((t, i) => (
+                  <div key={t.id} style={{
+                    padding: "10px 20px",
+                    borderBottom: "1px solid #0D1420",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "16px",
+                    background: i === 0 ? (t.win ? "#00FF8806" : "#FF2D5506") : "transparent",
+                    transition: "background 0.3s",
+                  }}>
+                    <span style={{ fontSize: "9px", color: "#3A4A60", minWidth: "70px" }}>{t.time}</span>
+                    <span style={{
+                      fontSize: "11px", fontWeight: "700", color: "#FFF",
+                      background: "#131C2C", padding: "2px 8px", borderRadius: "3px", minWidth: "44px", textAlign: "center",
+                    }}>{t.symbol}</span>
+                    <span style={{
+                      fontSize: "9px", fontWeight: "700",
+                      color: t.side === "LONG" ? "#00FF88" : "#FF6B35",
+                      letterSpacing: "1px",
+                    }}>{t.side}</span>
+                    <span style={{ flex: 1 }} />
+                    <span style={{
+                      fontSize: "13px", fontWeight: "900",
+                      color: t.win ? "#00FF88" : "#FF2D55",
+                      fontFamily: "'Courier New', monospace",
+                    }}>
+                      {t.win ? "+" : ""}{t.pnl} ({t.win ? "+" : ""}{t.pct}%)
+                    </span>
+                    <span style={{
+                      fontSize: "9px",
+                      color: t.win ? "#00FF88" : "#FF2D55",
+                      background: t.win ? "#00FF8815" : "#FF2D5515",
+                      border: `1px solid ${t.win ? "#00FF8840" : "#FF2D5540"}`,
+                      padding: "2px 8px", borderRadius: "3px",
+                    }}>{t.win ? "WIN" : "LOSS"}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* GROWTH CHART TAB */}
+        {tab === "growth" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+            <div style={{ display: "flex", gap: "12px", alignItems: "center", flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontSize: "9px", color: "#3A4A60", letterSpacing: "2px", marginBottom: "6px" }}>STARTING CAPITAL</div>
+                <div style={{ display: "flex", gap: "6px" }}>
+                  {[50, 100, 250, 500].map(v => (
+                    <button key={v} onClick={() => { setStartBal(v); setEquity(v); }} style={{
+                      padding: "7px 14px",
+                      background: startBal === v ? activeMode.color : "#0A0E18",
+                      color: startBal === v ? "#000" : "#3A4A60",
+                      border: `1px solid ${startBal === v ? activeMode.color : "#1C2535"}`,
+                      borderRadius: "3px", cursor: "pointer",
+                      fontSize: "11px", fontWeight: "700", fontFamily: "'Courier New', monospace",
+                    }}>${v}</button>
+                  ))}
+                </div>
+              </div>
+              <div style={{ marginLeft: "auto", textAlign: "right" }}>
+                <div style={{ fontSize: "9px", color: "#3A4A60", letterSpacing: "2px" }}>MODE: {activeMode.label} @ {activeMode.daily}%/DAY</div>
+                <div style={{ fontSize: "11px", color: activeMode.color }}>200-day compound projection</div>
+              </div>
+            </div>
+
+            <div style={{
+              background: "#07090F",
+              border: `1px solid ${activeMode.color}20`,
+              borderRadius: "8px",
+              padding: "20px",
+            }}>
+              <GrowthCanvas balance={startBal} dailyPct={activeMode.daily} mode={mode} />
+            </div>
+
+            {/* Milestone grid */}
+            <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
+              {milestones.map((m) => {
+                const d = daysTo(m.t);
+                const wks = Math.ceil(d / 5 * 7 / 7);
+                return (
+                  <div key={m.t} style={{
+                    flex: "1", minWidth: "150px",
+                    background: "#07090F",
+                    border: `1px solid ${m.color}30`,
+                    borderRadius: "6px",
+                    padding: "16px",
+                    position: "relative",
+                    overflow: "hidden",
+                  }}>
+                    <div style={{
+                      position: "absolute", bottom: 0, left: 0, right: 0, height: "3px",
+                      background: `linear-gradient(90deg, ${m.color}, ${m.color}40)`,
+                    }} />
+                    <div style={{ fontSize: "22px", fontWeight: "900", color: m.color, marginBottom: "6px" }}>{m.label}</div>
+                    <div style={{ fontSize: "11px", color: "#8A9BB5" }}>{d} trading days</div>
+                    <div style={{ fontSize: "13px", color: "#C8D4E8", fontWeight: "700", marginTop: "2px" }}>≈ {wks} weeks</div>
+                    <div style={{ fontSize: "9px", color: "#3A4A60", marginTop: "6px" }}>
+                      {((m.t / startBal - 1) * 100).toFixed(0)}% total return
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{
+              background: "#0A0A08",
+              border: "1px solid #FF6B3530",
+              borderRadius: "6px",
+              padding: "16px 20px",
+              fontSize: "11px",
+              color: "#8A7060",
+              lineHeight: "1.8",
+            }}>
+              ⚠ <strong style={{ color: "#FF6B35" }}>Reality Check:</strong> These projections assume EVERY trading day hits target. Real performance includes losing days, slippage, and drawdowns.
+              Expect 30–40% of days to be red. The compounding works IF AND ONLY IF the 2% daily loss limit is respected and the bot is shut down on bad days.
+              A well-tuned EA achieves target rate 3 out of 5 trading days — that's still enough to compound aggressively.
+            </div>
+          </div>
+        )}
+
+        {/* SIGNALS TAB */}
+        {tab === "signals" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+            <div style={{
+              background: `${activeMode.color}08`,
+              border: `1px solid ${activeMode.color}30`,
+              borderRadius: "6px",
+              padding: "16px 20px",
+              marginBottom: "4px",
+            }}>
+              <div style={{ fontSize: "9px", color: activeMode.color, letterSpacing: "3px", marginBottom: "6px" }}>TRADE INC SIGNAL SCORING</div>
+              <div style={{ fontSize: "12px", color: "#8A9BB5", lineHeight: "1.7" }}>
+                Each signal casts a weighted vote. A trade only fires when composite score ≥ <strong style={{ color: activeMode.color }}>75 / 100</strong>.
+                {activeMode.id === "rampage" && " RAMPAGE mode lowers threshold to 65 for higher frequency."}
+                {activeMode.id === "sniper" && " SNIPER mode raises threshold to 85 — only elite setups qualify."}
+              </div>
+            </div>
+
+            {SIGNALS.map((s, i) => (
+              <div key={i} style={{
+                background: "#07090F",
+                border: "1px solid #131C2C",
+                borderRadius: "6px",
+                padding: "18px 20px",
+              }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "10px" }}>
+                  <div style={{ fontSize: "13px", fontWeight: "700", color: "#FFF" }}>{s.name}</div>
+                  <div style={{
+                    background: activeMode.color + "20",
+                    border: `1px solid ${activeMode.color}50`,
+                    color: activeMode.color,
+                    padding: "3px 12px", borderRadius: "3px",
+                    fontSize: "11px", fontWeight: "900",
+                  }}>WEIGHT: {s.weight}%</div>
+                </div>
+                <div style={{ fontSize: "12px", color: "#6B7A99", lineHeight: "1.7", marginBottom: "12px" }}>{s.desc}</div>
+                <div style={{
+                  height: "4px", background: "#131C2C", borderRadius: "2px", overflow: "hidden",
+                }}>
+                  <div style={{
+                    width: `${s.weight * 3.3}%`,
+                    height: "100%",
+                    background: `linear-gradient(90deg, ${activeMode.color}, ${activeMode.color}80)`,
+                    borderRadius: "2px",
+                    boxShadow: `0 0 8px ${activeMode.color}60`,
+                  }} />
+                </div>
+              </div>
+            ))}
+
+            <div style={{
+              background: "#07090F",
+              border: "1px solid #131C2C",
+              borderRadius: "6px",
+              padding: "20px",
+            }}>
+              <div style={{ fontSize: "9px", color: "#3A4A60", letterSpacing: "2px", marginBottom: "14px" }}>ENTRY EXECUTION FLOW</div>
+              <div style={{ display: "flex", gap: "0", flexWrap: "wrap" }}>
+                {[
+                  { step: "01", label: "SCAN", desc: "Gap scanner 9 AM. Rank top 5 movers by vol × gap." },
+                  { step: "02", label: "SCORE", desc: "Run composite signal score. ≥75 = qualified." },
+                  { step: "03", label: "SIZE", desc: "Position = (Equity × risk%) ÷ ATR stop distance." },
+                  { step: "04", label: "ENTER", desc: "Limit order at bid+0.05%. Bracket order armed." },
+                  { step: "05", label: "MANAGE", desc: "Move stop to BE at 1R. Scale 50% at 1.5R target." },
+                ].map((s, i, arr) => (
+                  <div key={i} style={{ display: "flex", alignItems: "center", flex: "1", minWidth: "120px" }}>
+                    <div style={{
+                      background: "#0A0E18",
+                      border: `1px solid ${activeMode.color}40`,
+                      borderRadius: "6px",
+                      padding: "12px",
+                      flex: 1,
+                    }}>
+                      <div style={{ fontSize: "18px", fontWeight: "900", color: activeMode.color + "60", marginBottom: "4px" }}>{s.step}</div>
+                      <div style={{ fontSize: "11px", fontWeight: "700", color: activeMode.color, marginBottom: "4px" }}>{s.label}</div>
+                      <div style={{ fontSize: "9px", color: "#4A5A70", lineHeight: "1.5" }}>{s.desc}</div>
+                    </div>
+                    {i < arr.length - 1 && (
+                      <div style={{ color: activeMode.color + "60", fontSize: "16px", padding: "0 4px", flexShrink: 0 }}>→</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* MARKETS TAB */}
+        {tab === "markets" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+            <div style={{ fontSize: "9px", color: "#3A4A60", letterSpacing: "2px", marginBottom: "4px" }}>
+              APPROVED INSTRUMENTS FOR ${startBal} ACCOUNT — NO PDT RESTRICTIONS
+            </div>
+            {INSTRUMENTS.map((inst, i) => (
+              <div key={i} style={{
+                background: "#07090F",
+                border: inst.min <= startBal ? `1px solid ${activeMode.color}30` : "1px solid #131C2C",
+                borderRadius: "6px",
+                padding: "18px 20px",
+                opacity: inst.min <= startBal ? 1 : 0.5,
+              }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "8px" }}>
+                  <div>
+                    <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "6px" }}>
+                      <span style={{ fontSize: "14px", fontWeight: "700", color: inst.min <= startBal ? "#FFF" : "#3A4A60" }}>{inst.name}</span>
+                      <span style={{
+                        fontSize: "8px",
+                        background: inst.min <= startBal ? activeMode.color + "20" : "#131C2C",
+                        color: inst.min <= startBal ? activeMode.color : "#3A4A60",
+                        border: `1px solid ${inst.min <= startBal ? activeMode.color + "40" : "#1C2535"}`,
+                        padding: "2px 8px", borderRadius: "3px", letterSpacing: "1px",
+                      }}>{inst.tag}</span>
+                    </div>
+                    <div style={{ display: "flex", gap: "20px", flexWrap: "wrap" }}>
+                      {[
+                        ["MIN CAPITAL", `$${inst.min}`],
+                        ["LEVERAGE", inst.leverage],
+                        ["PDT RULE", inst.pdt ? "YES" : "NONE"],
+                        ["SPREADS", inst.spread.toUpperCase()],
+                      ].map(([l, v]) => (
+                        <div key={l}>
+                          <span style={{ fontSize: "8px", color: "#3A4A60" }}>{l} </span>
+                          <span style={{ fontSize: "10px", color: v === "NONE" ? "#00FF88" : "#8A9BB5", fontWeight: "700" }}>{v}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div style={{
+                    padding: "8px 16px",
+                    background: inst.min <= startBal ? "#00FF8810" : "#FF2D5510",
+                    border: `1px solid ${inst.min <= startBal ? "#00FF8830" : "#FF2D5530"}`,
+                    borderRadius: "4px",
+                    fontSize: "10px",
+                    fontWeight: "700",
+                    color: inst.min <= startBal ? "#00FF88" : "#FF2D55",
+                  }}>
+                    {inst.min <= startBal ? "✓ ELIGIBLE" : `NEED +$${inst.min - startBal}`}
+                  </div>
+                </div>
+              </div>
+            ))}
+
+            <div style={{
+              background: "linear-gradient(135deg, #0A1A08 0%, #07090F 100%)",
+              border: "1px solid #00FF8820",
+              borderRadius: "6px",
+              padding: "18px 20px",
+            }}>
+              <div style={{ fontSize: "9px", color: "#00FF88", letterSpacing: "3px", marginBottom: "10px" }}>⭐ RECOMMENDED STACK FOR $100</div>
+              <div style={{ fontSize: "12px", color: "#8A9BB5", lineHeight: "1.9" }}>
+                <span style={{ color: "#FFF", fontWeight: "700" }}>Platform:</span> Tradovate or NinjaTrader (Micro Futures, ~$50/mo)<br />
+                <span style={{ color: "#FFF", fontWeight: "700" }}>Instrument:</span> MES (Micro E-mini S&amp;P 500) — $5/point, $40 margin/contract<br />
+                <span style={{ color: "#FFF", fontWeight: "700" }}>Why:</span> No PDT rule. Trades 23 hrs/day. Commission ~$0.09/contract. True leverage without margin account.<br />
+                <span style={{ color: "#FFF", fontWeight: "700" }}>Automation:</span> Connect TradeInc EA via NinjaTrader strategy or Tradovate API<br />
+                <span style={{ color: activeMode.color, fontWeight: "900" }}>At {activeMode.daily}%/day on MES with $100 → ${project(daysTo(1000)).toFixed(0)} in ~{daysTo(1000)} trading days</span>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <style>{`
+        @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0.2} }
+      `}</style>
+    </div>
+  );
+}
